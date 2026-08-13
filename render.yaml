@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: ad-compose
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    # standard 档 2GB 内存，跑 isnet 抠图模型
+    # 想省钱可改 starter(512MB)，同时把下面的 RMBG_MODEL 换成 u2netp
+    plan: standard
+    envVars:
+      - key: RMBG_MODEL
+        value: isnet-general-use
+      - key: MAX_OUTPUT_SIDE
+        value: "3000"
