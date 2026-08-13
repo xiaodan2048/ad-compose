@@ -11,6 +11,7 @@
 import base64
 import io
 import os
+import threading
 from typing import Optional, Tuple
 
 import numpy as np
@@ -24,8 +25,35 @@ from rembg import new_session, remove
 app = FastAPI(title="Product Ad Compose Service", version="1.0.0")
 
 # isnet-general-use 对商品类目的边缘质量优于默认 u2net
+# 低内存实例（512MB）请把 RMBG_MODEL 设为 u2netp
 _RMBG_MODEL = os.getenv("RMBG_MODEL", "isnet-general-use")
-_session = new_session(_RMBG_MODEL)
+
+# 懒加载：模型首次使用时才下载和初始化。
+# 这样服务能立刻启动并通过健康检查，不会因为下载 179MB 模型而被平台判定为启动失败。
+_session = None
+_session_lock = threading.Lock()
+
+
+def get_session():
+    global _session
+    if _session is None:
+        with _session_lock:
+            if _session is None:
+                _session = new_session(_RMBG_MODEL)
+    return _session
+
+
+def _warmup():
+    try:
+        get_session()
+    except Exception as exc:  # noqa: BLE001
+        print("模型预热失败，将在首次请求时重试：%s" % exc, flush=True)
+
+
+@app.on_event("startup")
+def on_startup():
+    # 后台预热，不阻塞启动
+    threading.Thread(target=_warmup, daemon=True).start()
 
 MAX_SIDE = int(os.getenv("MAX_OUTPUT_SIDE", "3000"))
 FETCH_TIMEOUT = int(os.getenv("FETCH_TIMEOUT", "60"))
@@ -98,7 +126,7 @@ def cutout(image: Image.Image, difficulty: str) -> Image.Image:
         use_matting = difficulty in ("medium", "high")
         result = remove(
             image,
-            session=_session,
+            session=get_session(),
             alpha_matting=use_matting,
             alpha_matting_foreground_threshold=252,
             alpha_matting_background_threshold=12,
@@ -280,7 +308,7 @@ def harmonize(
 # ----------------------------------------------------------------------
 @app.get("/health")
 def health():
-    return {"status": "ok", "rmbg_model": _RMBG_MODEL}
+    return {"status": "ok", "rmbg_model": _RMBG_MODEL, "model_loaded": _session is not None}
 
 
 @app.post("/compose")
