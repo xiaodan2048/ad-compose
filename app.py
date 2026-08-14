@@ -58,6 +58,10 @@ def on_startup():
 MAX_SIDE = int(os.getenv("MAX_OUTPUT_SIDE", "3000"))
 # 输入图先降采样再抠图，防止大图在小内存实例上把进程撑爆
 MAX_INPUT_SIDE = int(os.getenv("MAX_INPUT_SIDE", "2400"))
+# 抠图在这个尺寸上进行，蒙版再放大回原图。
+# alpha matting 内存开销与像素数成正比且系数很大，必须限制在小图上做。
+MATTE_SIDE = int(os.getenv("MATTE_SIDE", "1024"))
+ALPHA_MATTING = os.getenv("ALPHA_MATTING", "1") not in ("0", "false", "False")
 FETCH_TIMEOUT = int(os.getenv("FETCH_TIMEOUT", "60"))
 
 
@@ -117,10 +121,13 @@ def load_image(source: str) -> Image.Image:
 # 抠图
 # ----------------------------------------------------------------------
 def cutout(image: Image.Image, difficulty: str) -> Image.Image:
-    """返回裁到外接矩形的 RGBA 商品图。"""
+    """返回裁到外接矩形的 RGBA 商品图。
+
+    抠图在缩小的副本上进行，得到的 alpha 蒙版再放大回原尺寸、套用到原始
+    像素上。边缘定位精度够用，商品细节保持原图分辨率，内存峰值大幅下降。
+    """
     image = image.convert("RGBA")
 
-    # 超大图先等比缩小，抠图精度几乎不受影响，内存峰值明显下降
     if max(image.size) > MAX_INPUT_SIDE:
         ratio = MAX_INPUT_SIDE / max(image.size)
         image = image.resize(
@@ -128,28 +135,39 @@ def cutout(image: Image.Image, difficulty: str) -> Image.Image:
             Image.LANCZOS,
         )
 
-    # 已经带干净 alpha 通道的 PNG 直接沿用，不要再抠一遍
+    # 已带干净 alpha 通道的 PNG 直接沿用，不再抠一遍
     alpha = np.array(image.getchannel("A"))
     if alpha.min() < 240 and (alpha < 16).mean() > 0.05:
         result = image
     else:
-        # 始终开启 alpha matting：浅色商品在白底上边缘对比极低，
-        # 不做 matting 会留下锯齿和一圈残底
-        result = remove(
-            image,
+        work = image
+        if max(image.size) > MATTE_SIDE:
+            ratio = MATTE_SIDE / max(image.size)
+            work = image.resize(
+                (max(1, int(image.width * ratio)),
+                 max(1, int(image.height * ratio))),
+                Image.LANCZOS,
+            )
+
+        cut = remove(
+            work,
             session=get_session(),
-            alpha_matting=True,
+            alpha_matting=ALPHA_MATTING,
             alpha_matting_foreground_threshold=250,
             alpha_matting_background_threshold=8,
             alpha_matting_erode_size=2 if difficulty == "high" else 4,
             post_process_mask=True,
-        )
-        result = result.convert("RGBA")
+        ).convert("RGBA")
 
-    # 边缘羽化 0.6px，消除锯齿和白边
+        mask = cut.getchannel("A")
+        if mask.size != image.size:
+            mask = mask.resize(image.size, Image.LANCZOS)
+        result = image.copy()
+        result.putalpha(mask)
+        del cut, work
+
     a = result.getchannel("A")
     a = a.filter(ImageFilter.GaussianBlur(0.6))
-    # 轻微内缩，吃掉白底残留的一圈亮边
     a = a.point(lambda v: 0 if v < 24 else min(255, int((v - 24) * 255 / 231)))
     result.putalpha(a)
 
@@ -157,7 +175,6 @@ def cutout(image: Image.Image, difficulty: str) -> Image.Image:
     if bbox is None:
         raise ValueError("抠图结果为空，请确认上传的是商品白底图")
     return result.crop(bbox)
-
 
 # ----------------------------------------------------------------------
 # 背景
@@ -319,7 +336,13 @@ def harmonize(
 # ----------------------------------------------------------------------
 @app.get("/health")
 def health():
-    return {"status": "ok", "rmbg_model": _RMBG_MODEL, "model_loaded": _session is not None}
+    return {
+        "status": "ok",
+        "rmbg_model": _RMBG_MODEL,
+        "model_loaded": _session is not None,
+        "matte_side": MATTE_SIDE,
+        "alpha_matting": ALPHA_MATTING,
+    }
 
 
 @app.post("/compose")
