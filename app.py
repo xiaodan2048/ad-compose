@@ -56,6 +56,8 @@ def on_startup():
     threading.Thread(target=_warmup, daemon=True).start()
 
 MAX_SIDE = int(os.getenv("MAX_OUTPUT_SIDE", "3000"))
+# 输入图先降采样再抠图，防止大图在小内存实例上把进程撑爆
+MAX_INPUT_SIDE = int(os.getenv("MAX_INPUT_SIDE", "2400"))
 FETCH_TIMEOUT = int(os.getenv("FETCH_TIMEOUT", "60"))
 
 
@@ -117,6 +119,14 @@ def load_image(source: str) -> Image.Image:
 def cutout(image: Image.Image, difficulty: str) -> Image.Image:
     """返回裁到外接矩形的 RGBA 商品图。"""
     image = image.convert("RGBA")
+
+    # 超大图先等比缩小，抠图精度几乎不受影响，内存峰值明显下降
+    if max(image.size) > MAX_INPUT_SIDE:
+        ratio = MAX_INPUT_SIDE / max(image.size)
+        image = image.resize(
+            (max(1, int(image.width * ratio)), max(1, int(image.height * ratio))),
+            Image.LANCZOS,
+        )
 
     # 已经带干净 alpha 通道的 PNG 直接沿用，不要再抠一遍
     alpha = np.array(image.getchannel("A"))
@@ -317,13 +327,24 @@ def compose(req: ComposeRequest):
         canvas = (req.output.width, req.output.height)
 
         # 1. 商品抠图（来自用户原图，全程不进生成模型）
-        product = cutout(load_image(req.product_image), req.layout.cutout_difficulty)
+        try:
+            product_src = load_image(req.product_image)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=400, detail="商品图读取失败：%s" % exc
+            )
+        product = cutout(product_src, req.layout.cutout_difficulty)
 
         # 2. 背景
         source = req.background_url or req.background_image
         if not source:
             raise ValueError("缺少背景图，background_url 与 background_image 至少提供一个")
-        background = fit_cover(load_image(source), canvas)
+        try:
+            background = fit_cover(load_image(source), canvas)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502, detail="背景图下载失败：%s" % exc
+            )
 
         # 3. 版式
         product, px, py = place(product, canvas, req.layout)
@@ -371,8 +392,8 @@ def compose(req: ComposeRequest):
             },
         )
 
-    except requests.HTTPError as exc:
-        raise HTTPException(status_code=502, detail="背景图下载失败：%s" % exc)
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
