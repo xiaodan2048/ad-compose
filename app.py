@@ -133,14 +133,15 @@ def cutout(image: Image.Image, difficulty: str) -> Image.Image:
     if alpha.min() < 240 and (alpha < 16).mean() > 0.05:
         result = image
     else:
-        use_matting = difficulty in ("medium", "high")
+        # 始终开启 alpha matting：浅色商品在白底上边缘对比极低，
+        # 不做 matting 会留下锯齿和一圈残底
         result = remove(
             image,
             session=get_session(),
-            alpha_matting=use_matting,
-            alpha_matting_foreground_threshold=252,
-            alpha_matting_background_threshold=12,
-            alpha_matting_erode_size=3 if difficulty == "high" else 6,
+            alpha_matting=True,
+            alpha_matting_foreground_threshold=250,
+            alpha_matting_background_threshold=8,
+            alpha_matting_erode_size=2 if difficulty == "high" else 4,
             post_process_mask=True,
         )
         result = result.convert("RGBA")
